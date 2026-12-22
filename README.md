@@ -1,4 +1,4 @@
-<p align="center">
+<p align="left">
   <img src="bootify-logo-simple-transparent.png" alt="Bootify logo" width="160">
 </p>
 
