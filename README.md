@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="bootify-logo-simple-transparent.png" alt="Bootify logo" width="160">
+</p>
+
 # Bootify
 
 Combine several OS installation ISOs into **one** installer ISO. Boot it once
