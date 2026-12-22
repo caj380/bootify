@@ -1,0 +1,26 @@
+# Bootify configuration. Copy to bootify.conf and pass with -c bootify.conf.
+# NOTE: these values (including the password) are stored in plain text on the
+# generated ISO, because Windows/XP answer files need them. Treat the ISO as
+# sensitive, and change the password after installation.
+
+# Account created on every OS (admin / sudo / wheel)
+USERNAME=user
+PASSWORD=ChangeMe123
+
+# Hostname prefix; each OS gets <HOSTNAME>-<name>, truncated to 15 characters
+HOSTNAME=bootify
+
+# Linux timezone (Olson), Windows Vista+ timezone id, and XP timezone index
+# (XP index 85 = GMT, 35 = Eastern, 20 = Central, 10 = Mountain, 4 = Pacific)
+TIMEZONE=UTC
+WIN_TIMEZONE=UTC
+XP_TIMEZONE=85
+
+LOCALE=en_US.UTF-8
+KEYMAP=us
+ORG=
+
+# Optional: skip the disk prompt. DANGEROUS - this disk is wiped.
+#TARGET_DISK=/dev/sda
+# Optional: skip the "type ERASE" confirmation and edition prompts (only with TARGET_DISK).
+#AUTO_CONFIRM=yes

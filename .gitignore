@@ -1,0 +1,7 @@
+# personal config (contains your password)
+bootify.conf
+# build output and ISOs
+*.iso
+*.qcow2
+out/
+.DS_Store

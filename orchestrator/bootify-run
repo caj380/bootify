@@ -1,0 +1,114 @@
+#!/bin/bash
+# Bootify orchestrator - main state machine.
+#
+# Every boot of the Bootify media lands here (unless GRUB's next.cfg sends the
+# machine straight into a Windows/Linux installer). We locate our state on the
+# target disk, check whether the current step finished, and launch the next one.
+set -o pipefail
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin TERM=${TERM:-linux}
+L=/usr/local/lib/bootify
+for f in common prepare windows linux nextcfg finalize; do
+    # shellcheck disable=SC1090
+    source "$L/$f.sh"
+done
+
+step_desc() {
+    local kind=${1%%:*} i=${1#*:}
+    case $kind in
+        xp) echo "Install ${E_LABEL[$i]} (text-mode + GUI setup)" ;;
+        nt6apply) echo "Apply ${E_WIMNAME[$i]:-${E_LABEL[$i]}} image" ;;
+        debian) echo "Install ${E_LABEL[$i]} (debootstrap)" ;;
+        winpe) echo "Configure Windows boot files (WinPE)" ;;
+        ubuntu|anaconda) echo "Install ${E_LABEL[$i]}" ;;
+        finalize) echo "Install the multi-boot menu" ;;
+    esac
+}
+
+step_done() {
+    local kind=${1%%:*} i=${1#*:}
+    case $kind in
+        xp) xp_done "$i" ;;
+        winpe) winpe_done ;;
+        ubuntu|anaconda) linux_done "$i" ;;
+        *) return 1 ;;
+    esac
+}
+
+launch_step() {
+    local step=$1 kind=${1%%:*} i=${1#*:}
+    case $kind in
+        ubuntu) ubuntu_prepare "$i" ;;
+        anaconda) anaconda_prepare "$i" ;;
+        winpe) winpe_prepare ;;
+        xp) : ;;   # files were laid down during prepare
+    esac
+    nextcfg_write "$step"
+    STEP_LAUNCHED=1
+    state_save
+    reboot_countdown "Rebooting into: $(step_desc "$step"). Leave the Bootify media connected; it will resume automatically."
+}
+
+advance() { STEP_IDX=$((STEP_IDX + 1)); STEP_LAUNCHED=0; state_save; save_log; }
+
+run_steps() {
+    while [ "$STEP_IDX" -lt "${#STEPS[@]}" ]; do
+        local step=${STEPS[$STEP_IDX]}
+        local kind=${step%%:*} i=${step#*:}
+        say "Step $((STEP_IDX + 1))/${#STEPS[@]}: $(step_desc "$step")"
+        case $kind in
+            xp|winpe|ubuntu|anaconda)
+                if [ "$STEP_LAUNCHED" = 1 ]; then
+                    if step_done "$step"; then
+                        info "completed."
+                        advance; continue
+                    fi
+                    if [ "$kind" = xp ] && xp_needs_refill "$i"; then
+                        xp_refill "$i"; launch_step "$step"; continue
+                    fi
+                    warn "This step was started but has not finished yet."
+                    case $(ask "[c]ontinue it (reboot into it again), [s]kip it, or open a s[h]ell? [c]" c) in
+                        s|S) warn "Skipping $step"; advance; continue ;;
+                        h|H) bash -l; continue ;;
+                    esac
+                fi
+                launch_step "$step"
+                ;;
+            nt6apply) nt6_apply "$i"; advance ;;
+            debian) debian_install "$i"; advance ;;
+            finalize) nextcfg_clear; finalize; return ;;
+            *) die "unknown step $step" ;;
+        esac
+    done
+}
+
+main() {
+    echo >&2
+    printf '\033[1m  Bootify - multi-OS installer\033[0m\n' >&2
+    [ -n "$BFY_ID" ] || die "bootify.id= missing from the kernel command line"
+    find_media || die "Could not find the Bootify media (id $BFY_ID). Was the ISO written in raw/dd mode?"
+    # shellcheck disable=SC1091
+    source "$BFY_MEDIA/bootify/plan.sh"
+
+    if grep -qw 'bootify.shell=1' /proc/cmdline; then
+        echo "Bootify rescue shell. Run 'bootify-run' to start the installer." >&2
+        bash -l
+    fi
+
+    if ! grep -qw 'bootify.fresh=1' /proc/cmdline && find_state; then
+        state_load
+        uefi_keep_media_first
+        say "Resuming installation on $DISK"
+    elif ! grep -qw 'bootify.fresh=1' /proc/cmdline && find_completed; then
+        say "This installation already completed on $(disk_of_part "$BFY_DONE_DEV")."
+        info "Remove the Bootify media and boot from the hard disk."
+        info "To wipe that disk and install everything again, choose"
+        info "'START OVER' in the Bootify boot menu."
+        rescue_menu
+    else
+        prepare
+        uefi_keep_media_first
+    fi
+    run_steps
+}
+
+main "$@"

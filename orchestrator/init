@@ -1,0 +1,42 @@
+#!/bin/sh
+# Bootify initramfs /init
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin TERM=linux HOME=/root
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /dev/shm /run /tmp /media /mnt
+mount -t devpts devpts /dev/pts
+# devtmpfs has no /dev/fd; bash process substitution needs it
+[ -e /dev/fd ] || ln -s /proc/self/fd /dev/fd
+for n in 0:stdin 1:stdout 2:stderr; do [ -e /dev/${n#*:} ] || ln -s /proc/self/fd/${n%%:*} /dev/${n#*:}; done
+mount -t tmpfs tmpfs /run
+echo 0 >/proc/sys/kernel/printk 2>/dev/null
+if [ -d /sys/firmware/efi ]; then
+    modprobe -q efivarfs
+    mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null
+fi
+hostname bootify
+
+echo "Bootify: loading drivers..."
+for m in fuse loop isofs udf vfat nls_cp437 nls_iso8859_1 nls_utf8 ext4 ntfs3 \
+         sd_mod sr_mod usb_storage uas ahci ata_piix ata_generic nvme \
+         virtio_pci virtio_blk virtio_scsi xhci_pci ehci_pci ohci_pci uhci_hcd \
+         mmc_block sdhci_pci hid_generic usbhid; do
+    modprobe -q "$m" 2>/dev/null
+done
+for n in 1 2 3; do
+    find /sys/devices -name modalias -type f -exec cat {} + 2>/dev/null | sort -u |
+        xargs -r modprobe -qab 2>/dev/null
+    sleep 1
+done
+
+# pick the primary console (last console= wins)
+tty=$(awk '{print $NF}' /sys/class/tty/console/active 2>/dev/null)
+[ -z "$tty" ] || [ "$tty" = tty0 ] && tty=tty1
+[ -c "/dev/$tty" ] || tty=console
+
+while true; do
+    setsid -c /bin/bash /usr/local/bin/bootify-run </dev/$tty >/dev/$tty 2>&1
+    echo "bootify-run exited; starting a shell (type 'bootify-run' to restart, 'reboot -f' to reboot)." >/dev/$tty
+    setsid -c /bin/bash -l </dev/$tty >/dev/$tty 2>&1
+done
