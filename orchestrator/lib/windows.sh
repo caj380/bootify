@@ -11,11 +11,11 @@
 #               in the plan) runs bcdboot for every applied Windows.
 
 # ---- Windows XP ---------------------------------------------------------------
-# xp_winnt_sif IDX KEY OEM : Bootify's answer-file settings (merged over the ISO's own
+# xp_winnt_sif IDX KEY OEM [PNPPATH] : Bootify's answer-file settings (merged over the ISO's own
 # WINNT.SIF by sif_merge). Keep values simple: text-mode setup's INF parser is strict
 # (no "" escapes inside quoted strings).
 xp_winnt_sif() {
-    local i=$1 key=$2 oem=$3 mode=FullUnattended
+    local i=$1 key=$2 oem=$3 pnp=${4:-} mode=FullUnattended
     [ -n "$key" ] || mode=DefaultHide     # setup will stop and ask for the product key
     cat <<EOF
 [Data]
@@ -40,6 +40,7 @@ xp_winnt_sif() {
     DriverSigningPolicy=Ignore
     NonDriverSigningPolicy=Ignore
     Hibernation=No
+$( [ -n "$pnp" ] && printf '    OemPnPDriversPath="%s"\n' "$pnp" )
 
 [GuiUnattended]
     AdminPassword="${CFG_PASSWORD}"
@@ -83,6 +84,7 @@ reg add "$wl" /v DefaultUserName /t REG_SZ /d ${CFG_USERNAME} /f
 reg add "$wl" /v DefaultPassword /t REG_SZ /d ${CFG_PASSWORD} /f
 reg add "$wl" /v DefaultDomainName /t REG_SZ /d %COMPUTERNAME% /f
 reg add "$wl" /v AutoLogonCount /t REG_DWORD /d 1 /f
+if exist %SystemDrive%\Bootify\install-apps.cmd reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce" /v BootifyApps /t REG_SZ /d "%SystemDrive%\Bootify\install-apps.cmd" /f
 echo done> %SystemDrive%\\bootify-xp.done
 EOF
 }
@@ -202,6 +204,24 @@ xp_prepare() {
         cp -r "$o" "$t/\$WIN_NT\$.~LS/\$OEM\$" || die "copy failed"
         oem=Yes
     fi
+    # drivers=DIR: $OEM$\$1 is copied to C:\ at the end of text mode, and GUI setup
+    # searches OemPnPDriversPath (folders relative to C:\) for PnP drivers
+    local pnp=""
+    if [ -n "${E_DRIVERS[$i]}" ]; then
+        info "copying drivers..."
+        mkdir -p "$t/\$WIN_NT\$.~LS/\$OEM\$/\$1/Bootify"
+        cp -r "$BFY_MEDIA/${E_DRIVERS[$i]}" "$t/\$WIN_NT\$.~LS/\$OEM\$/\$1/Bootify/drivers" || die "copy failed"
+        oem=Yes
+        pnp=$(cd "$t/\$WIN_NT\$.~LS/\$OEM\$/\$1" && find Bootify/drivers -type f -iname '*.inf' -exec dirname {} \; | sort -u | tr '/' '\\' | paste -sd';' -)
+    fi
+    # apps=DIR: installers + install-apps.cmd on the partition root (setup keeps them);
+    # bootify-xp.cmd schedules install-apps.cmd to run at the first logon
+    if [ -n "${E_APPS[$i]}" ]; then
+        info "copying applications..."
+        mkdir -p "$t/Bootify"
+        cp -r "$BFY_MEDIA/${E_APPS[$i]}/apps" "$t/Bootify/apps" || die "copy failed"
+        cp "$BFY_MEDIA/${E_APPS[$i]}/install-apps.cmd" "$t/Bootify/install-apps.cmd"
+    fi
     # DriverPacks (and similar) media keep their tools in \OEM on the CD and find it
     # by scanning drive letters C: onwards for \OEM - put it on the XP partition root
     if o=$(ipath "$m" OEM) && [ -d "$o" ]; then
@@ -227,7 +247,14 @@ xp_prepare() {
         : >/tmp/bfy-base.sif
     fi
     rm -f "$t/\$WIN_NT\$.~BT/"[Ww][Ii][Nn][Nn][Tt].[Ss][Ii][Ff]
-    xp_winnt_sif "$i" "$key" "$oem" >/tmp/bfy-ovl.sif
+    if [ -n "$pnp" ]; then
+        # keep the media's own driver paths (DriverPacks, nLite) and add ours
+        local bp; bp=$(tr -d '\r' </tmp/bfy-base.sif | sed -n 's/^[[:space:]]*[Oo][Ee][Mm][Pp][Nn][Pp][Dd][Rr][Ii][Vv][Ee][Rr][Ss][Pp][Aa][Tt][Hh][[:space:]]*=[[:space:]]*"\{0,1\}\([^"]*\)"\{0,1\}.*/\1/p' | head -n1)
+        [ -n "$bp" ] && pnp="$bp;$pnp"
+        [ ${#pnp} -le 4096 ] || warn "OemPnPDriversPath is ${#pnp} characters; XP setup may ignore paths beyond 4096"
+        info "driver folders: $(tr ';' '\n' <<<"$pnp" | wc -l)"
+    fi
+    xp_winnt_sif "$i" "$key" "$oem" "$pnp" >/tmp/bfy-ovl.sif
     sif_merge /tmp/bfy-base.sif /tmp/bfy-ovl.sif | crlf >"$t/\$WIN_NT\$.~BT/WINNT.SIF"
     xp_firstlogon_cmd | crlf >"$t/bootify-xp.cmd"
     xp_fix_dupes "$t"
@@ -302,20 +329,37 @@ $( if [ "$build" -ge 9200 ]; then
         <Password><Value>$p</Value><PlainText>true</PlainText></Password>
         <LogonCount>1</LogonCount>
       </AutoLogon>
-$( if [ "$build" -ge 9200 ]; then cat <<EOX
-      <FirstLogonCommands>
-        <SynchronousCommand wcm:action="add">
-          <Order>1</Order>
-          <Description>Disable Fast Startup/hibernation (unsafe with multi-boot)</Description>
-          <CommandLine>powercfg.exe /h off</CommandLine>
-        </SynchronousCommand>
-      </FirstLogonCommands>
-EOX
-fi )
+$( nt6_firstlogon "$i" "$build" )
     </component>
   </settings>
 </unattend>
 EOF
+}
+
+# nt6_firstlogon IDX BUILD : <FirstLogonCommands> (runs once, as the auto-logged-on user)
+nt6_firstlogon() {
+    local i=$1 build=$2 n=0
+    { [ "$build" -ge 9200 ] || [ -n "${E_APPS[$i]}" ]; } || return 0
+    echo "      <FirstLogonCommands>"
+    if [ "$build" -ge 9200 ]; then
+        n=$((n + 1)); cat <<EOX
+        <SynchronousCommand wcm:action="add">
+          <Order>$n</Order>
+          <Description>Disable Fast Startup/hibernation (unsafe with multi-boot)</Description>
+          <CommandLine>powercfg.exe /h off</CommandLine>
+        </SynchronousCommand>
+EOX
+    fi
+    if [ -n "${E_APPS[$i]}" ]; then
+        n=$((n + 1)); cat <<EOX
+        <SynchronousCommand wcm:action="add">
+          <Order>$n</Order>
+          <Description>Bootify: install applications</Description>
+          <CommandLine>cmd.exe /c "%SystemDrive%\Bootify\install-apps.cmd"</CommandLine>
+        </SynchronousCommand>
+EOX
+    fi
+    echo "      </FirstLogonCommands>"
 }
 
 nt6_apply() {
@@ -334,6 +378,18 @@ nt6_apply() {
     local windir; windir=$(ipath "$t" Windows) || die "applied image has no \\Windows directory"
     mkdir -p "$windir/Panther"
     nt6_unattend "$i" | crlf >"$windir/Panther/unattend.xml"
+    # extras: apps run at first logon (FirstLogonCommands); drivers are added to the
+    # offline image by DISM in the WinPE pass, before Windows first starts
+    if [ -n "${E_APPS[$i]}" ] || [ -n "${E_DRIVERS[$i]}" ]; then mkdir -p "$t/Bootify"; fi
+    if [ -n "${E_APPS[$i]}" ]; then
+        info "copying applications..."
+        cp -r "$BFY_MEDIA/${E_APPS[$i]}/apps" "$t/Bootify/apps" || die "copy failed"
+        cp "$BFY_MEDIA/${E_APPS[$i]}/install-apps.cmd" "$t/Bootify/install-apps.cmd"
+    fi
+    if [ -n "${E_DRIVERS[$i]}" ]; then
+        info "copying drivers..."
+        cp -r "$BFY_MEDIA/${E_DRIVERS[$i]}" "$t/Bootify/drivers" || die "copy failed"
+    fi
     echo "${E_NAME[$i]}" >"$t/bootify-tag-${E_NAME[$i]}.txt"
     sync; umount "$t"; iso_umount "$i"
 }
@@ -367,6 +423,15 @@ if "!T!"=="" (
 ) else (
   echo [$n] bcdboot !T!\\Windows /s !SYS!>> "%LOG%"
   bcdboot !T!\\Windows /s !SYS! /p >> "%LOG%" 2>&1 || bcdboot !T!\\Windows /s !SYS! >> "%LOG%" 2>&1
+  if exist !T!\\Bootify\\drivers (
+    if exist %SystemRoot%\\System32\\dism.exe (
+      echo [$n] dism /Add-Driver>> "%LOG%"
+      dism /Image:!T!\\ /Add-Driver /Driver:!T!\\Bootify\\drivers /Recurse /ForceUnsigned >> "%LOG%" 2>&1
+      echo [$n] dism exit code !ERRORLEVEL!>> "%LOG%"
+    ) else (
+      echo [$n] dism.exe not available in this WinPE - drivers not added>> "%LOG%"
+    )
+  )
   del /f !T!\\bootify-tag-$n.txt
 )
 EOF

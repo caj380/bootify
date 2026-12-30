@@ -20,7 +20,7 @@ die() { printf '\033[1;31m[bootify] ERROR:\033[0m %s\n' "$*" >&2; exit 1; }
 trap 'rc=$?; printf "\033[1;31m[bootify] ERROR:\033[0m command failed (exit %s, build.sh line %s): %s\n" "$rc" "$LINENO" "$BASH_COMMAND" >&2' ERR
 
 msg "Installing build tools"
-apk add --no-cache -q xorriso grub grub-bios grub-efi mtools dosfstools 7zip cpio gzip kmod openssl findutils coreutils >/dev/null
+apk add --no-cache -q xorriso grub grub-bios grub-efi mtools dosfstools 7zip cpio gzip kmod openssl findutils coreutils grep >/dev/null
 
 # ---------------------------------------------------------------- config
 declare -A CFG=([USERNAME]=user [PASSWORD]=bootify [HOSTNAME]=bootify [TIMEZONE]=UTC
@@ -44,7 +44,64 @@ fi
 
 # ---------------------------------------------------------------- detect ISOs
 E_NAME=(); E_TYPE=(); E_ISO=(); E_ISOMB=(); E_SIZE=(); E_LABEL=(); E_EDITION=(); E_INDEX=(); E_KEY=()
+E_APPS=(); E_DRIVERS=(); E_PKGS=(); E_KALI=()
 GRAFTS=()
+
+crlf() { sed 's/$/\r/'; }
+
+# app_args FILE : silent-install switches for a Windows .exe installer
+# (FILE.args next to it wins; otherwise detect common installer frameworks)
+app_args() {
+    local f=$1
+    if [ -f "$f.args" ]; then tr -d '\r' <"$f.args" | head -n1; return; fi
+    if grep -qaF 'Inno Setup' "$f"; then echo '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-'
+    elif grep -qaF -e 'Nullsoft' -e 'NullsoftInst' "$f"; then echo '/S'
+    elif grep -qaF '.wixburn' "$f"; then echo '/quiet /norestart'
+    elif grep -qaF 'InstallShield' "$f"; then echo '/s /v"/qn REBOOT=ReallySuppress"'
+    else return 1; fi
+}
+
+# apps_cmd DIR NAME : writes install-apps.cmd for the installers at the top of DIR
+apps_cmd() {
+    local dir=$1 name=$2 f b args n=0 total
+    total=$(find "$dir" -maxdepth 1 -type f \( -iname '*.msi' -o -iname '*.msp' -o -iname '*.exe' -o -iname '*.cmd' -o -iname '*.bat' -o -iname '*.reg' \) | wc -l)
+    [ "$total" -gt 0 ] || die "$name: apps folder has no .msi/.msp/.exe/.cmd/.bat/.reg files at its top level"
+    echo '@echo off'
+    echo 'rem Bootify: installs the apps in the apps folder (generated at build time)'
+    echo 'set D=%~dp0apps'
+    echo 'set LOG=%~dp0apps.log'
+    echo 'title Bootify: installing applications'
+    echo 'echo Bootify app installation %DATE% %TIME%>> "%LOG%"'
+    while IFS= read -r f; do
+        b=$(basename "$f"); n=$((n + 1))
+        echo "echo [$n/$total] Installing $b ..."
+        case ${b,,} in
+            *.msi) echo "start \"\" /wait msiexec /i \"%D%\\$b\" /qn /norestart" ;;
+            *.msp) echo "start \"\" /wait msiexec /p \"%D%\\$b\" /qn /norestart" ;;
+            *.cmd|*.bat) echo "call \"%D%\\$b\"" ;;
+            *.reg) echo "regedit /s \"%D%\\$b\"" ;;
+            *.exe)
+                if args=$(app_args "$f"); then
+                    printf '      %s: %s\n' "$b" "$args" >&2
+                else
+                    args=""
+                    msg "WARNING: $name: no silent switch known for $b - it will run interactively. Put its switches in $b.args to make it silent." >&2
+                fi
+                echo "start \"\" /wait \"%D%\\$b\" $args" ;;
+        esac
+        echo "echo $b: exit code %ERRORLEVEL%>> \"%LOG%\""
+    done < <(find "$dir" -maxdepth 1 -type f \( -iname '*.msi' -o -iname '*.msp' -o -iname '*.exe' -o -iname '*.cmd' -o -iname '*.bat' -o -iname '*.reg' \) | LC_ALL=C sort)
+    echo 'echo Done.>> "%LOG%"'
+}
+
+# read_pkgs VALUE : packages= value (inline list or @file) -> space-separated names
+read_pkgs() {
+    local v=$1 list
+    if [[ $v == @* ]]; then list=$(sed 's/#.*//' "${v#@}" | tr -d '\r'); else list=$v; fi
+    list=$(tr -s ' \t\n' ' ' <<<"$list" | sed 's/^ //; s/ $//')
+    [[ -z $list || $list =~ ^[a-z0-9][a-z0-9+.:=~-]*( [a-z0-9][a-z0-9+.:=~-]*)*$ ]] || die "invalid package list: $list"
+    printf '%s' "$list"
+}
 
 detect() { # detect ISO -> prints "type|label"
     local iso=$1 list info
@@ -100,7 +157,7 @@ for entry in "$@"; do
     declare -A o=()
     IFS=',' read -ra kv <<<"$opts"
     for p in "${kv[@]}"; do [ -n "$p" ] && o[${p%%=*}]=${p#*=}; done
-    for k in "${!o[@]}"; do case $k in name|type|size|label|edition|index|key) ;; *) die "$orig: unknown option '$k'" ;; esac; done
+    for k in "${!o[@]}"; do case $k in name|type|size|label|edition|index|key|apps|drivers|packages|kali) ;; *) die "$orig: unknown option '$k'" ;; esac; done
 
     msg "Inspecting $orig"
     iso_check "$path" "$orig"
@@ -121,6 +178,33 @@ for entry in "$@"; do
     E_ISOMB+=($(( ($(stat -c %s "$path") + 1048575) / 1048576 )))
     E_SIZE+=("${o[size]:-}"); E_EDITION+=("${o[edition]:-}"); E_INDEX+=("${o[index]:-}"); E_KEY+=("${o[key]:-}")
     GRAFTS+=("/$iso_rel=$path")
+
+    # optional extras: Windows drivers/apps, Linux packages, Kali package set
+    ex=extras/$name; apps_rel=""; drv_rel=""; pkgs=""; kali=""
+    if [ -n "${o[apps]:-}" ] || [ -n "${o[drivers]:-}" ]; then
+        case $typ in windows-xp|windows-nt6) ;; *) die "$orig: apps= and drivers= are for Windows media (use packages= for Linux)" ;; esac
+    fi
+    if [ -n "${o[apps]:-}" ]; then
+        mkdir -p "$TREE/$ex"
+        apps_cmd "${o[apps]}" "$name" | crlf >"$TREE/$ex/install-apps.cmd"
+        GRAFTS+=("/$ex/apps=${o[apps]}"); apps_rel=$ex
+        printf '      apps: %s installer(s)\n' "$(grep -c '^echo \[' "$TREE/$ex/install-apps.cmd")"
+    fi
+    if [ -n "${o[drivers]:-}" ]; then
+        [ -n "$(find "${o[drivers]}" -type f -iname '*.inf' | head -n1)" ] || die "$orig: drivers folder contains no .inf files"
+        GRAFTS+=("/$ex/drivers=${o[drivers]}"); drv_rel=$ex/drivers
+        printf '      drivers: %s .inf file(s)\n' "$(find "${o[drivers]}" -type f -iname '*.inf' | wc -l)"
+    fi
+    if [ -n "${o[packages]:-}" ]; then
+        case $typ in ubuntu|debian) ;; *) die "$orig: packages= is supported for Debian, Ubuntu and Kali media" ;; esac
+        pkgs=$(read_pkgs "${o[packages]}")
+        printf '      packages: %s\n' "$pkgs"
+    fi
+    if [ -n "${o[kali]:-}" ]; then
+        [[ $label == Kali* ]] || die "$orig: kali= only applies to Kali Linux media"
+        case ${o[kali]} in default|core|minimal) kali=${o[kali]} ;; *) die "$orig: kali= must be default, core or minimal" ;; esac
+    fi
+    E_APPS+=("$apps_rel"); E_DRIVERS+=("$drv_rel"); E_PKGS+=("$pkgs"); E_KALI+=("$kali")
     unset o
     n=$((n + 1))
 done
@@ -133,7 +217,7 @@ touch "$TREE/bootify/id-$ID"
 {
     echo "# Bootify plan $ID - generated $(date -u +%FT%TZ)"
     for k in "${!CFG[@]}"; do declare "CFG_$k=${CFG[$k]}"; declare -p "CFG_$k"; done
-    declare -p E_NAME E_TYPE E_ISO E_ISOMB E_SIZE E_LABEL E_EDITION E_INDEX E_KEY
+    declare -p E_NAME E_TYPE E_ISO E_ISOMB E_SIZE E_LABEL E_EDITION E_INDEX E_KEY E_APPS E_DRIVERS E_PKGS E_KALI
 } | sed -E 's/^declare -(-|a) /declare -g\1 /; s/^declare -g- /declare -g /' >"$TREE/bootify/plan.sh"
 
 # ---------------------------------------------------------------- orchestrator rootfs

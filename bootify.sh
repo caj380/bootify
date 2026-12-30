@@ -25,6 +25,14 @@ Per-ISO options (after a colon, comma separated):
   edition=Pro     Windows: pick the image whose name contains this text
   index=6         Windows: pick image by index in install.wim
   key=XXXXX-...   Windows product key (required for unattended XP)
+  drivers=DIR     Windows: folder of drivers (.inf + files, any subfolders) to add
+                  (NT6: injected offline with DISM; XP: installed during setup)
+  apps=DIR        Windows: folder of installers run at first logon, in name order:
+                  .msi (silent), .exe (silent switch auto-detected for Inno, NSIS,
+                  WiX, InstallShield; or put switches in FILE.exe.args), .cmd/.bat, .reg
+  packages=LIST   Debian/Ubuntu/Kali: packages to install, space separated
+                  ("vim git htop") or a file with one package per line
+  kali=SET        Kali: default (tools + Xfce), core (Xfce, no tool set) or minimal
 
 Config file (KEY=VALUE lines): USERNAME PASSWORD HOSTNAME TIMEZONE WIN_TIMEZONE
   XP_TIMEZONE LOCALE KEYMAP ORG TARGET_DISK AUTO_CONFIRM  (see bootify.conf.example)
@@ -81,6 +89,22 @@ for e in "${ENTRIES[@]}"; do
     [ -f "$path" ] || die "ISO not found: $path"
     [[ $opts != *'|'* ]] || die "options must not contain '|'"
     ARGS+=(-v "$(abspath "$path"):/in/$i.iso:ro")
+    # apps=/drivers= name host folders and packages= may name a list file: mount them
+    # into the container and point the option at the mount
+    new=""; kv=()
+    [ -z "$opts" ] || IFS=',' read -ra kv <<<"$opts"
+    for p in ${kv[@]+"${kv[@]}"}; do
+        k=${p%%=*}; v=${p#*=}
+        case $k in
+            apps|drivers)
+                [ -d "$v" ] || die "$k folder not found: $v"
+                ARGS+=(-v "$(abspath "$v"):/in/$i-$k:ro"); p="$k=/in/$i-$k" ;;
+            packages)
+                if [ -f "$v" ]; then ARGS+=(-v "$(abspath "$v"):/in/$i-packages.txt:ro"); p="packages=@/in/$i-packages.txt"; fi ;;
+        esac
+        new="${new:+$new,}$p"
+    done
+    opts=$new
     BUILD_ARGS+=("/in/$i.iso|$(basename "$path")|$opts")
     i=$((i + 1))
 done
