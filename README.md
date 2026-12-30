@@ -40,7 +40,7 @@ target machine from it and leave the stick plugged in until it says *All done*.
 | `windows-nt6` | Vista, 7, 8.x, 10, 11 (`sources/install.wim/esd/swm`) | The chosen edition is applied straight to an NTFS partition with wimlib, plus a generated `unattend.xml`. One WinPE pass (the newest `boot.wim`) runs `bcdboot` for all of them. OOBE finishes unattended on each Windows' first boot. Windows 11 TPM/Secure Boot checks don't apply because Setup isn't used. |
 | `ubuntu` | Ubuntu Server ≥ 20.04, Ubuntu Desktop ≥ 24.04 | Subiquity **autoinstall**, booted from the staged ISO, installing into the pre-made partition. |
 | `anaconda` | Fedora Server/Everything DVD or netinst, RHEL, Rocky, Alma, CentOS Stream | **Kickstart** (`inst.repo=hd:…iso`). Fedora *Live* ISOs can't be automated, so they are treated as `manual`. |
-| `debian` | Debian netinst / DVD (not live), Kali Linux installer ISOs | `debootstrap` from the ISO's package pool, run directly by the installer: base system, kernel, user, DHCP networking. No reboot needed. Kali also gets `kali-linux-default` + `kali-desktop-xfce` from the ISO (what Kali's own installer picks by default). |
+| `debian` | Debian netinst / DVD (not live), Kali Linux installer ISOs | `debootstrap` from the ISO's package pool, run directly by the installer: base system, kernel, user, DHCP networking. No reboot needed. Kali also gets `kali-linux-default` + `kali-desktop-xfce` from the ISO (what Kali's own installer picks by default; `kali=core` or `kali=minimal` installs less). |
 | `manual` | anything else (Arch, Mint, openSUSE, Kubuntu…) | Gets its own empty partition and a GRUB entry that boots the ISO (via `loopback.cfg`), so you can install it by hand into that partition afterwards. |
 
 Detection can be overridden per ISO with `type=…`.
@@ -97,6 +97,66 @@ answer files need them. Change the password after installing.
 
 `TARGET_DISK=/dev/sda` together with `AUTO_CONFIRM=yes` makes the installer fully
 hands-off. It will wipe that disk without asking, so be careful.
+
+## Drivers, applications and packages
+
+Per-ISO options add your own drivers, programs and packages to each OS:
+
+```sh
+./bootify.sh -o multi.iso -c bootify.conf \
+    win7.iso:edition=Ultimate,drivers=/path/to/win7-drivers,apps=/path/to/win7-apps \
+    winxp.iso:key=XXXXX-XXXXX-XXXXX-XXXXX-XXXXX,drivers=/path/to/xp-drivers,apps=/path/to/xp-apps \
+    'debian-netinst.iso:packages=vim git htop' \
+    kali-installer.iso:packages=/path/to/kali-packages.txt,kali=core
+```
+
+**`drivers=DIR`** (Windows): a folder of drivers in `.inf` form. Subfolders are
+fine, so you can drop in extracted driver packages as they are. Drivers that only
+come as a `setup.exe` belong in `apps=` instead.
+
+* *Vista–11:* the WinPE stage adds them to the installed image with
+  `dism /Add-Driver /Recurse` before Windows starts for the first time, so
+  storage and network drivers work right away. They must match the Windows
+  version and architecture (64-bit Windows also needs signed drivers). Results
+  are in `bootify-winpe.log`.
+* *XP:* the folder is copied to `C:\Bootify\drivers` and added to
+  `OemPnPDriversPath`, so GUI setup installs matching drivers, including ones
+  for devices XP has no driver for. Paths from the ISO's own `WINNT.SIF`
+  (DriverPacks, nLite) are kept. *Text-mode* storage (SATA/AHCI/RAID) drivers
+  are not slipstreamed: use an ISO with them integrated, or IDE mode.
+
+**`apps=DIR`** (Windows): installers that run once, at the first logon of the
+configured user, in file-name order (prefix names with `01-`, `02-`… to choose
+the order). Only files at the top of the folder are run. Subfolders are copied
+along, for installers that need their files. Progress and exit codes are written
+to `C:\Bootify\apps.log`.
+
+| File | Runs as |
+|---|---|
+| `.msi` / `.msp` | `msiexec /i` (or `/p`) `… /qn /norestart` |
+| `.exe` | with the switches in `NAME.exe.args` if that file exists. Otherwise Bootify detects the installer type at build time: Inno Setup (`/VERYSILENT …`), NSIS (`/S`), WiX bundles (`/quiet /norestart`), InstallShield (`/s /v"/qn"`). If the type is unknown, the build prints a warning and the installer runs with its normal window. |
+| `.cmd` / `.bat` | `call` |
+| `.reg` | `regedit /s` |
+
+**`packages=LIST`** (Debian, Kali, Ubuntu): package names separated by spaces
+(quote the whole argument), or the path to a text file with one package per line
+(`#` comments allowed).
+
+* *Debian/Kali:* whatever is on the ISO is installed during installation.
+* *The rest, and everything for Ubuntu:* installed on first boot from the
+  distribution's online repositories by `bootify-packages.service`. The service
+  waits for the network and retries at every boot until it succeeds. Its log is
+  `/var/log/bootify-packages.log`.
+
+**`kali=default|core|minimal`** (Kali):
+
+* `default`: the standard tool set plus the Xfce desktop, like Kali's own
+  installer. It is large: plan on an hour or more on old hardware.
+* `core`: Xfce without the tool set.
+* `minimal`: command line only.
+
+On machines with under 4 GB of RAM the installer adds temporary swap during the
+Debian/Kali package installation.
 
 ## Known limitations / caveats
 
