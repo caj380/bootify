@@ -134,6 +134,9 @@ orchestrator/bootify-run   state machine (resume logic)
 orchestrator/lib/*.sh      prepare / windows / linux / nextcfg / finalize
 ```
 
+Want to fix something or add support for more media? See
+[CONTRIBUTING.md](CONTRIBUTING.md) for the build, test and PR workflow.
+
 ## Troubleshooting
 
 * Pick *rescue shell* in the USB menu for a root shell with all the tools
