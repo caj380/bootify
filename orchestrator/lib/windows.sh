@@ -427,7 +427,7 @@ if "!T!"=="" (
     if exist %SystemRoot%\\System32\\dism.exe (
       echo [$n] dism /Add-Driver>> "%LOG%"
       dism /Image:!T!\\ /Add-Driver /Driver:!T!\\Bootify\\drivers /Recurse /ForceUnsigned >> "%LOG%" 2>&1
-      echo [$n] dism exit code !ERRORLEVEL!>> "%LOG%"
+      >> "%LOG%" echo [$n] dism exit code !ERRORLEVEL!
     ) else (
       echo [$n] dism.exe not available in this WinPE - drivers not added>> "%LOG%"
     )

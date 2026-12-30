@@ -71,7 +71,7 @@ apps_cmd() {
     echo 'set D=%~dp0apps'
     echo 'set LOG=%~dp0apps.log'
     echo 'title Bootify: installing applications'
-    echo 'echo Bootify app installation %DATE% %TIME%>> "%LOG%"'
+    echo '>> "%LOG%" echo Bootify app installation %DATE% %TIME%'
     while IFS= read -r f; do
         b=$(basename "$f"); n=$((n + 1))
         echo "echo [$n/$total] Installing $b ..."
@@ -89,9 +89,10 @@ apps_cmd() {
                 fi
                 echo "start \"\" /wait \"%D%\\$b\" $args" ;;
         esac
-        echo "echo $b: exit code %ERRORLEVEL%>> \"%LOG%\""
+        # redirect first: in "echo ... 0>> file" cmd reads the digit as a stream number
+        echo ">> \"%LOG%\" echo $b: exit code %ERRORLEVEL%"
     done < <(find "$dir" -maxdepth 1 -type f \( -iname '*.msi' -o -iname '*.msp' -o -iname '*.exe' -o -iname '*.cmd' -o -iname '*.bat' -o -iname '*.reg' \) | LC_ALL=C sort)
-    echo 'echo Done.>> "%LOG%"'
+    echo '>> "%LOG%" echo Done.'
 }
 
 # read_pkgs VALUE : packages= value (inline list or @file) -> space-separated names
