@@ -95,6 +95,14 @@ apps_cmd() {
     echo '>> "%LOG%" echo Done.'
 }
 
+# win_names DIR WHAT : Windows (FAT32 during XP setup, NTFS) can't store these names
+win_names() {
+    local bad
+    bad=$(find "$1" -name '*[:*?"<>|\\]*' 2>/dev/null | head -n 5)
+    [ -z "$bad" ] || die "$2 folder has names Windows can't store (: * ? \" < > | \\):
+$(sed "s|^$1/|    |" <<<"$bad")"
+}
+
 # read_pkgs VALUE : packages= value (inline list or @file) -> space-separated names
 read_pkgs() {
     local v=$1 list
@@ -186,6 +194,7 @@ for entry in "$@"; do
         case $typ in windows-xp|windows-nt6) ;; *) die "$orig: apps= and drivers= are for Windows media (use packages= for Linux)" ;; esac
     fi
     if [ -n "${o[apps]:-}" ]; then
+        win_names "${o[apps]}" "$orig: apps"
         mkdir -p "$TREE/$ex"
         apps_cmd "${o[apps]}" "$name" | crlf >"$TREE/$ex/install-apps.cmd"
         GRAFTS+=("/$ex/apps=${o[apps]}"); apps_rel=$ex
@@ -193,6 +202,7 @@ for entry in "$@"; do
     fi
     if [ -n "${o[drivers]:-}" ]; then
         [ -n "$(find "${o[drivers]}" -type f -iname '*.inf' | head -n1)" ] || die "$orig: drivers folder contains no .inf files"
+        win_names "${o[drivers]}" "$orig: drivers"
         GRAFTS+=("/$ex/drivers=${o[drivers]}"); drv_rel=$ex/drivers
         printf '      drivers: %s .inf file(s)\n' "$(find "${o[drivers]}" -type f -iname '*.inf' | wc -l)"
     fi
