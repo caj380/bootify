@@ -75,6 +75,12 @@ EOF
   late-commands:
     - curtin in-target --target=/target -- sh -c "printf '%s\\n' 'grub-pc grub-pc/install_devices multiselect' 'grub-pc grub-pc/install_devices_empty boolean true' | debconf-set-selections" || true
     - sh -c '[ -s /run/bfy-bootorder ] && efibootmgr -o "\$(cat /run/bfy-bootorder)" || true'
+$( if [ -n "${E_PKGS[$i]}" ]; then
+     d=$(mktemp -d)
+     pkg_firstboot_files "$d" "${E_PKGS[$i]}"
+     echo "    - sh -c 'echo $(tar -czf - -C "$d" etc usr | base64 -w0) | base64 -d | tar -xzf - -C /target'"
+     rm -rf "$d"
+   fi )
     - touch /target/bootify-done
   shutdown: reboot
 EOF
@@ -126,6 +132,61 @@ EOF
     sync
 }
 
+# ---- extra packages (packages=...) ----------------------------------------------
+# pkg_firstboot_files ROOT "PKGS" : adds a first-boot service to the system at ROOT
+# that installs PKGS from the distribution's online repositories. It waits for the
+# network and retries on every boot until the repositories are reachable.
+pkg_firstboot_files() {
+    local r=$1 pkgs=$2
+    mkdir -p "$r/usr/local/sbin" "$r/etc/systemd/system/multi-user.target.wants" "$r/etc/bootify"
+    # shellcheck disable=SC2086
+    printf '%s\n' $pkgs >"$r/etc/bootify/packages"
+    cat >"$r/usr/local/sbin/bootify-packages" <<'EOF'
+#!/bin/sh
+# Bootify: installs the packages in /etc/bootify/packages (the packages= build option)
+# that could not be installed from the installation media.
+LIST=/etc/bootify/packages
+[ -s "$LIST" ] || exit 0
+exec >>/var/log/bootify-packages.log 2>&1
+echo "=== $(date)"
+export DEBIAN_FRONTEND=noninteractive
+APT="apt-get -y -o DPkg::Lock::Timeout=600"
+n=0
+until $APT update; do
+  n=$((n + 1))
+  if [ $n -ge 30 ]; then echo "repositories not reachable - will retry at next boot"; exit 1; fi
+  sleep 20
+done
+pkgs=$(cat "$LIST")
+if ! $APT install $pkgs; then
+  failed=""
+  for p in $pkgs; do $APT install "$p" || failed="$failed $p"; done
+  [ -z "$failed" ] || echo "could not install:$failed"
+fi
+rm -f "$LIST"
+systemctl disable bootify-packages.service
+echo "done"
+EOF
+    chmod 755 "$r/usr/local/sbin/bootify-packages"
+    cat >"$r/etc/systemd/system/bootify-packages.service" <<'EOF'
+[Unit]
+Description=Bootify: install requested packages
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/bootify/packages
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/bootify-packages
+TimeoutStartSec=0
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    ln -sf /etc/systemd/system/bootify-packages.service \
+        "$r/etc/systemd/system/multi-user.target.wants/bootify-packages.service"
+}
+
 # ---- Debian via debootstrap ---------------------------------------------------
 debian_install() {
     local i=$1 m t=/media/target dev code arch karch hash
@@ -170,7 +231,14 @@ debian_install() {
     local kali=0 extra=""
     [[ $code == kali* ]] && kali=1
     if [ "$kali" = 1 ]; then
-        local p; for p in kali-linux-default kali-desktop-xfce; do
+        local want
+        case ${E_KALI[$i]:-default} in
+            core) want="kali-linux-core kali-desktop-xfce" ;;
+            minimal) want="kali-linux-core" ;;
+            *) want="kali-linux-default kali-desktop-xfce" ;;
+        esac
+        info "Kali package set: ${E_KALI[$i]:-default}"
+        local p; for p in $want; do
             [ -n "$(find "$m/pool" -name "${p}_*.deb" 2>/dev/null | head -n1)" ] && extra="$extra $p"
         done
         info "Kali packages: ${extra:-none found on the ISO} (this takes a while)"
@@ -189,6 +257,15 @@ getent group sudo >/dev/null && usermod -aG sudo '${CFG_USERNAME}'
 if [ -n "${extra}" ]; then
   apt-get install -y ${extra} || apt-get install -y kali-linux-core || true
 fi
+if [ -n "${E_PKGS[$i]}" ]; then
+  # packages= : install what the ISO has now; the rest goes to the first-boot service
+  avail=""; miss=""
+  for p in ${E_PKGS[$i]}; do
+    if apt-cache show "\$p" >/dev/null 2>&1; then avail="\$avail \$p"; else miss="\$miss \$p"; fi
+  done
+  if [ -n "\$avail" ] && ! apt-get install -y \$avail; then miss="\$miss \$avail"; fi
+  printf '%s\\n' \$miss > /tmp/bootify-missing
+fi
 if [ -x /usr/sbin/NetworkManager ]; then
   # a desktop with NetworkManager manages networking (and DNS) itself
   rm -f /etc/systemd/network/80-bootify-dhcp.network
@@ -203,14 +280,22 @@ ln -sf /usr/share/zoneinfo/${CFG_TIMEZONE:-UTC} /etc/localtime
 if [ -f /etc/locale.gen ]; then sed -i 's/^# *\\(${CFG_LOCALE:-en_US.UTF-8}\\)/\\1/' /etc/locale.gen; locale-gen || true; fi
 exit 0
 EOF
+    chroot_setup "$t"
     # the chroot's apt output goes to the log; show a heartbeat so long installs don't look hung
     ( while sleep 30; do
         printf '\r    %s packages installed so far...' "$(chroot "$t" dpkg-query -W -f='.\n' 2>/dev/null | wc -l)" >&2
       done ) &
     local hb=$!
-    chroot "$t" /bin/sh /tmp/bootify-setup.sh >>"$BFY_LOG" 2>&1 || { kill $hb 2>/dev/null; echo >&2; umount_target "$t"; die "Debian chroot configuration failed (see log)"; }
+    chroot "$t" /bin/sh /tmp/bootify-setup.sh >>"$BFY_LOG" 2>&1 || { kill $hb 2>/dev/null; echo >&2; chroot_cleanup "$t"; umount_target "$t"; die "Debian chroot configuration failed (see log)"; }
     kill $hb 2>/dev/null; wait $hb 2>/dev/null; echo >&2
+    chroot_cleanup "$t"
     rm -f "$t/tmp/bootify-setup.sh"
+    local miss; miss=$(tr '\n' ' ' <"$t/tmp/bootify-missing" 2>/dev/null | sed 's/^ *//; s/ *$//')
+    if [ -n "$miss" ]; then
+        info "not on the ISO, installed at first boot (needs network): $miss"
+        pkg_firstboot_files "$t" "$miss"
+    fi
+    rm -f "$t/tmp/bootify-missing"
     if [ "$kali" = 1 ]; then
         echo "deb http://http.kali.org/kali $code $comps" >"$t/etc/apt/sources.list"
     else
@@ -223,6 +308,27 @@ EOF
     touch "$t/bootify-done"
     umount_target "$t"
     iso_umount "$i"
+}
+
+# chroot_setup ROOT : keep package scripts from starting services inside the target
+# (they can hang the install), and add temporary swap on low-memory machines, where
+# a large apt run from the RAM-based installer can otherwise stall or be OOM-killed.
+chroot_setup() {
+    local t=$1 mem
+    printf '#!/bin/sh\n# Bootify: no service starts during installation\nexit 101\n' >"$t/usr/sbin/policy-rc.d"
+    chmod 755 "$t/usr/sbin/policy-rc.d"
+    mem=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
+    if [ "${mem:-0}" -lt 4096 ]; then
+        info "low memory (${mem} MiB): adding 2 GiB of temporary swap"
+        if { fallocate -l 2G "$t/bootify.swap" 2>/dev/null || dd if=/dev/zero of="$t/bootify.swap" bs=1M count=2048 2>/dev/null; } &&
+            chmod 600 "$t/bootify.swap" && mkswap "$t/bootify.swap" >/dev/null && swapon "$t/bootify.swap"; then :
+        else warn "could not add swap"; rm -f "$t/bootify.swap"; fi
+    fi
+}
+chroot_cleanup() {
+    local t=$1
+    rm -f "$t/usr/sbin/policy-rc.d"
+    if [ -f "$t/bootify.swap" ]; then swapoff "$t/bootify.swap" 2>/dev/null; rm -f "$t/bootify.swap"; fi
 }
 
 umount_target() {
