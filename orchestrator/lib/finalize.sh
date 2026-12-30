@@ -225,6 +225,13 @@ EOF
         runq sfdisk --delete "$DISK" "$PN_CIDATA"
     else
         runq fatlabel "$(pdev "$PN_CIDATA")" BFY_BOOT
+        # BIOS Windows treats the ACTIVE partition as the system partition and opens
+        # its BCD store there during first-boot setup (spbcd.dll). With XP in the plan
+        # the XP partition was active (XP setup needs it), but WinPE put bootmgr + BCD
+        # on this partition, so Vista/7 setup failed with "Windows could not complete
+        # the installation". Make this partition the only active one. XP is unaffected:
+        # GRUB starts its NTLDR directly.
+        runq sfdisk --activate "$DISK" "$PN_CIDATA" || warn "could not mark partition $PN_CIDATA active"
     fi
     if [ -n "$PN_STAGE" ] && [ "$keep_stage" = 0 ]; then
         runq sfdisk --delete "$DISK" "$PN_STAGE"
